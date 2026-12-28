@@ -98,12 +98,34 @@ def _mount_google_drive():
 
 
 def _drive_api_service():
-    """Google Drive API service using the runtime credentials (drive.file scope)."""
-    from google.colab import auth as _colab_auth
+    """Google Drive API service: injected OAuth refresh token first, Colab session auth as fallback."""
     from googleapiclient.discovery import build as _drive_build
+
+    _tokens = _load_hub_tokens()
+    if _tokens.get('drive_refresh_token'):
+        from google.auth.transport.requests import Request as _GoogleRequest
+        from google.oauth2.credentials import Credentials as _Creds
+
+        creds = _Creds(
+            token=None,
+            refresh_token=_tokens.get('drive_refresh_token'),
+            token_uri=_tokens.get('drive_token_uri') or 'https://oauth2.googleapis.com/token',
+            client_id=_tokens.get('drive_client_id'),
+            client_secret=_tokens.get('drive_client_secret'),
+        )
+        creds.refresh(_GoogleRequest())
+        return _drive_build('drive', 'v3', credentials=creds, cache_discovery=False)
+    from google.colab import auth as _colab_auth
 
     creds = _colab_auth.get_user_credentials()
     return _drive_build('drive', 'v3', credentials=creds, cache_discovery=False)
+
+
+def _drive_cache_log(where, exc):
+    try:
+        _save(f'drive_cache_{where}_failed_{type(exc).__name__}')
+    except Exception:
+        pass
 
 
 def _drive_cache_folder_id(service):
@@ -158,7 +180,8 @@ def _drive_api_prefetch(artifact, weights_root):
             destination.unlink(missing_ok=True)
             return False
         return True
-    except Exception:
+    except Exception as exc:
+        _drive_cache_log('prefetch', exc)
         return False
 
 
@@ -190,7 +213,8 @@ def _drive_api_store(artifact, local_path):
         while response is None:
             _status, response = request.next_chunk()
         return int(response.get('size') or 0) == int(artifact.get('bytes') or 0)
-    except Exception:
+    except Exception as exc:
+        _drive_cache_log('store', exc)
         return False
 
 

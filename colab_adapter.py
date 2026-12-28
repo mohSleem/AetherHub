@@ -624,7 +624,24 @@ def main(control_file):
     import runtime_versions
     llama_tag = runtime_versions.llama_tag(wb_cfg)
     hub_tokens = runtime_versions.load_hub_tokens(wb_cfg)
-    has_tokens = bool(hub_tokens.get('hf_token') or hub_tokens.get('modelscope_token'))
+    if control.get('drive_cache', True):
+        try:
+            from pathlib import Path as _P
+
+            _cfg_dir = _P.home() / '.config' / 'colab-cli'
+            _wanted = str(control.get('colab_account') or '').strip()
+            _cands = sorted(_cfg_dir.glob('token.*.json')) if _cfg_dir.is_dir() else []
+            _tok_file = next((p for p in _cands if p.name == _wanted), _cands[0] if _cands else None)
+            if _tok_file is not None:
+                _tok = json.loads(_tok_file.read_text(encoding='utf8'))
+                if _tok.get('refresh_token'):
+                    hub_tokens['drive_refresh_token'] = _tok.get('refresh_token')
+                    hub_tokens['drive_client_id'] = _tok.get('client_id')
+                    hub_tokens['drive_client_secret'] = _tok.get('client_secret')
+                    hub_tokens['drive_token_uri'] = _tok.get('token_uri') or 'https://oauth2.googleapis.com/token'
+        except Exception:
+            pass
+    has_tokens = bool(hub_tokens.get('hf_token') or hub_tokens.get('modelscope_token') or hub_tokens.get('drive_refresh_token'))
     use_modern_worker = bool(
         is_high_vram
         or catalog.is_new(selection)
