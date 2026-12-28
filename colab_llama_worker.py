@@ -70,6 +70,33 @@ def _drive_cache_dir():
     return None
 
 
+def _mount_google_drive():
+    """Best-effort mount of Google Drive so the CAS cache can persist across Colab sessions."""
+    if not DRIVE_CACHE:
+        return False
+    base = Path('/content/drive/MyDrive')
+    if base.is_dir():
+        return True
+    try:
+        import signal
+
+        def _raise_timeout(signum, frame):
+            raise TimeoutError('google drive mount timed out')
+
+        old_handler = signal.signal(signal.SIGALRM, _raise_timeout)
+        signal.setitimer(signal.ITIMER_REAL, 90.0)
+        try:
+            from google.colab import drive as _gdrive
+
+            _gdrive.mount('/content/drive', force_remount=False)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old_handler)
+    except Exception:
+        return False
+    return base.is_dir()
+
+
 def resolve_ssh_host_key_options(watch_root=None):
     """Build hardened OpenSSH host-key options for fallback tunnels (never defaults to insecure bypass)."""
     base_root = Path(watch_root) if watch_root is not None else ROOT
@@ -574,6 +601,7 @@ def main():
                 pass
 
         weights_root = ROOT / 'weights'
+        _mount_google_drive()
         drive_cache = _drive_cache_dir()
         cas_dir = (drive_cache / 'cas') if drive_cache is not None else None
         hub_tokens = _load_hub_tokens()
