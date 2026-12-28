@@ -97,6 +97,103 @@ def _mount_google_drive():
     return base.is_dir()
 
 
+def _drive_api_service():
+    """Google Drive API service using the runtime credentials (drive.file scope)."""
+    from google.colab import auth as _colab_auth
+    from googleapiclient.discovery import build as _drive_build
+
+    creds = _colab_auth.get_user_credentials()
+    return _drive_build('drive', 'v3', credentials=creds, cache_discovery=False)
+
+
+def _drive_cache_folder_id(service):
+    query = "mimeType='application/vnd.google-apps.folder' and name='AetherHubCache' and trashed=false"
+    found = service.files().list(q=query, spaces='drive', fields='files(id)', pageSize=1).execute().get('files') or []
+    if found:
+        return found[0]['id']
+    folder = service.files().create(
+        body={'name': 'AetherHubCache', 'mimeType': 'application/vnd.google-apps.folder'},
+        fields='id',
+    ).execute()
+    return folder['id']
+
+
+def _drive_api_prefetch(artifact, weights_root):
+    """Download a Drive-cached blob (named by SHA256) into weights_root when present."""
+    if not DRIVE_CACHE or not isinstance(artifact, dict):
+        return False
+    digest = str(artifact.get('sha256') or '').strip().lower()
+    filename = str(artifact.get('filename') or '').strip()
+    if not digest or not filename:
+        return False
+    destination = Path(weights_root) / filename
+    if destination.is_file():
+        return False
+    try:
+        service = _drive_api_service()
+        folder_id = _drive_cache_folder_id(service)
+        found = service.files().list(
+            q=f"'{folder_id}' in parents and name='{digest}.gguf' and trashed=false",
+            spaces='drive', fields='files(id,size)', pageSize=1,
+        ).execute().get('files') or []
+        if not found:
+            return False
+        expected = int(artifact.get('bytes') or 0)
+        if expected and int(found[0].get('size') or 0) != expected:
+            return False
+        from googleapiclient.http import MediaIoBaseDownload
+
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        request = service.files().get_media(fileId=found[0]['id'])
+        with open(destination, 'wb') as handle:
+            downloader = MediaIoBaseDownload(handle, request, chunksize=8 * 1024 * 1024)
+            done = False
+            while not done:
+                _status, done = downloader.next_chunk()
+        hasher = hashlib.sha256()
+        with open(destination, 'rb') as handle:
+            for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b''):
+                hasher.update(chunk)
+        if hasher.hexdigest() != digest:
+            destination.unlink(missing_ok=True)
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _drive_api_store(artifact, local_path):
+    """Upload a verified local artifact into the Drive cache folder (best effort)."""
+    if not DRIVE_CACHE or not isinstance(artifact, dict):
+        return False
+    digest = str(artifact.get('sha256') or '').strip().lower()
+    local_path = Path(local_path)
+    if not digest or not local_path.is_file():
+        return False
+    try:
+        service = _drive_api_service()
+        folder_id = _drive_cache_folder_id(service)
+        found = service.files().list(
+            q=f"'{folder_id}' in parents and name='{digest}.gguf' and trashed=false",
+            spaces='drive', fields='files(id,size)', pageSize=1,
+        ).execute().get('files') or []
+        if found:
+            return True
+        from googleapiclient.http import MediaFileUpload
+
+        media = MediaFileUpload(str(local_path), mimetype='application/octet-stream', resumable=True, chunksize=8 * 1024 * 1024)
+        request = service.files().create(
+            body={'name': f'{digest}.gguf', 'parents': [folder_id]},
+            media_body=media, fields='id,size',
+        )
+        response = None
+        while response is None:
+            _status, response = request.next_chunk()
+        return int(response.get('size') or 0) == int(artifact.get('bytes') or 0)
+    except Exception:
+        return False
+
+
 def resolve_ssh_host_key_options(watch_root=None):
     """Build hardened OpenSSH host-key options for fallback tunnels (never defaults to insecure bypass)."""
     base_root = Path(watch_root) if watch_root is not None else ROOT
@@ -606,12 +703,20 @@ def main():
         cas_dir = (drive_cache / 'cas') if drive_cache is not None else None
         hub_tokens = _load_hub_tokens()
         _save('downloading_model')
+        if drive_cache is None:
+            _drive_api_prefetch(ARTIFACT, weights_root)
         model_path = ensure_artifact_bundle(client, _attach_hub_tokens(ARTIFACT, hub_tokens), weights_root, _save, cache_dir=cas_dir)
+        if drive_cache is None:
+            _drive_api_store(ARTIFACT, model_path)
         mmproj_path = None
         mmproj_art = ARTIFACT.get('mmproj')
         if isinstance(mmproj_art, dict) and mmproj_art.get('filename') and mmproj_art.get('sha256'):
             _save('downloading_mmproj')
+            if drive_cache is None:
+                _drive_api_prefetch(mmproj_art, weights_root)
             mmproj_path = ensure_artifact_bundle(client, _attach_hub_tokens(mmproj_art, hub_tokens), weights_root, _save, cache_dir=cas_dir)
+            if drive_cache is None:
+                _drive_api_store(mmproj_art, mmproj_path)
 
         keyfile = ROOT / 'api-key'
         keyfile.write_text(API_KEY, encoding='utf8')
