@@ -17,6 +17,7 @@ DEFAULT_GATEWAY_SETTINGS = {
     'loop_guard_enabled': True,
     'auto_requeue_radeon': False,
     'radeon_min_credits_floor': 5.0,
+    'radeon_idle_stop_sec': 3600,
 }
 
 _THINK_TAG_RE = re.compile(r'<think>.*?</think>\s*', re.DOTALL | re.IGNORECASE)
@@ -60,8 +61,19 @@ def normalize_gateway_settings(raw: dict | None) -> dict:
     raw_qtimeout = raw.get('radeon_queue_timeout_sec')
     if isinstance(raw_qtimeout, (int, float)) and not isinstance(raw_qtimeout, bool):
         fval = float(raw_qtimeout)
-        if math.isfinite(fval) and fval > 0:
-            out['radeon_queue_timeout_sec'] = int(round(max(60.0, min(fval, 86400.0))))
+        if math.isfinite(fval):
+            if fval <= 0:
+                out['radeon_queue_timeout_sec'] = 0
+            else:
+                out['radeon_queue_timeout_sec'] = int(round(max(60.0, min(fval, 86400.0))))
+    raw_idle = raw.get('radeon_idle_stop_sec')
+    if isinstance(raw_idle, (int, float)) and not isinstance(raw_idle, bool):
+        ival = float(raw_idle)
+        if math.isfinite(ival):
+            if ival <= 0:
+                out['radeon_idle_stop_sec'] = 0
+            else:
+                out['radeon_idle_stop_sec'] = int(round(max(300.0, min(ival, 86400.0))))
     return out
 
 

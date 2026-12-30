@@ -9,13 +9,19 @@ from gateway import Attention, Stopped
 
 
 LONG_COMPUTE_STAGES = frozenset({
+    'starting',
     'compiling_hip_engine',
     'compiling',
     'building',
     'installing_build_tools',
     'installing_deps',
+    'installing_runtime',
+    'installing_comfyui',
     'downloading_strata_runtime',
     'downloading_engine_source',
+    'downloading_weights',
+    'downloading_models',
+    'downloading_model',
     'loading_model',
     'warming_up',
 })
@@ -176,8 +182,12 @@ def poll_detached_worker(
     max_consecutive_errors=0,
 ):
     """Poll remote status.json until ready/failed, detecting worker crash or progress stall."""
-    deadline = time.monotonic() + timeout
-    last_change = time.monotonic()
+    now_start = time.monotonic()
+    timeout_f = max(0.1, float(timeout))
+    extend_window = max(float(stall_timeout), timeout_f) if (stall_timeout and stall_timeout > 0) else timeout_f
+    deadline = now_start + timeout_f
+    hard_deadline = now_start + (max(timeout_f * 4.0, 14400.0) if timeout_f >= 600.0 else timeout_f * 4.0)
+    last_change = now_start
     last_state_key = None
     previous_msg = None
     polls_without_change = 0
@@ -213,6 +223,8 @@ def poll_detached_worker(
             last_state_key = state_key
             last_change = time.monotonic()
             polls_without_change = 0
+            # Progress-aware extension: never kill an actively downloading/building worker at an arbitrary wall clock.
+            deadline = min(hard_deadline, max(deadline, last_change + extend_window))
         else:
             polls_without_change += 1
 
@@ -241,11 +253,12 @@ def poll_detached_worker(
                     log_file=log_file,
                 )
             except Exception as exc:
-                if _is_transient_probe_error(exc) and (max_consecutive_errors > 0 or stage in LONG_COMPUTE_STAGES):
+                is_ws_transient = 'websocket' in exc.__class__.__name__.lower()
+                if _is_transient_probe_error(exc) and (max_consecutive_errors > 0 or stage in LONG_COMPUTE_STAGES or is_ws_transient):
                     consecutive_errors += 1
                     err_budget = max(max_consecutive_errors, 12)
                     if consecutive_errors == 1 and emit:
-                        emit(f'{prefix}云端处于耗时阶段（{stage or "running"}），探活响应较慢，继续等待…')
+                        emit(f'{prefix}云端处于耗时阶段（{stage or "running"}），探活响应较慢或连接波动（{exc.__class__.__name__}），继续等待…')
                     if consecutive_errors >= err_budget:
                         raise Attention('与 Radeon 云端持续通信中断，云端下载/编译任务已保留，可稍后重试续接。') from None
                     if cancel is not None:
@@ -271,8 +284,9 @@ def poll_detached_worker(
                 hint = f' 日志末尾：{tail.splitlines()[-1]}' if tail else ''
                 raise Attention(f'{error_prefix}：云端后台进程已意外退出（PID {probe.get("pid")}）。{hint}')
             elif stage in LONG_COMPUTE_STAGES:
-                # Worker confirmed alive during a heavy compile/build phase; refresh stall timer.
+                # Worker confirmed alive during a heavy compile/build phase; refresh stall & outer timers.
                 last_change = time.monotonic()
+                deadline = min(hard_deadline, max(deadline, last_change + extend_window))
 
         effective_stall = max(stall_timeout, 2100) if (stall_timeout > 0 and stage in LONG_COMPUTE_STAGES) else stall_timeout
         if effective_stall > 0 and (time.monotonic() - last_change) >= effective_stall:

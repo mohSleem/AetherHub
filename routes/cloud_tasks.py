@@ -133,7 +133,7 @@ def register(app, ctx):
         min_vram_gb = max(0, _parse_num('min_vram_gb', 16, int))
         min_ram_gb = max(0, _parse_num('min_ram_gb', 0, int))
         sliding_idle_minutes = max(0.0, _parse_num('sliding_idle_minutes', 20.0, float))
-        hard_ttl_minutes = max(0.0, _parse_num('hard_ttl_minutes', 120.0, float))
+        hard_ttl_minutes = max(0.0, _parse_num('hard_ttl_minutes', 240.0, float))
 
         platforms = {}
         if ctx.compute is not None and isinstance(getattr(ctx.compute, 'platforms', None), dict):
@@ -213,6 +213,31 @@ def register(app, ctx):
             account=str(body.get('account') or ''),
             endpoint=str(body.get('endpoint') or ''),
             reason=str(body.get('reason') or 'manual').strip() or 'manual',
+        )
+        return web.json_response(res)
+
+    async def colab_runtime_lease_update(request):
+        if ctx.colab_registry is None:
+            raise Attention('Colab 运行时管理器未初始化。')
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise Attention('请求格式无效。')
+        raw_auto = body.get('auto_unassign')
+        if raw_auto is not None and not isinstance(raw_auto, bool):
+            raise Attention('参数 auto_unassign 必须为布尔值（true/false）。')
+        ext_raw = body.get('extend_minutes')
+        ext_val = float(ext_raw) if ext_raw is not None and str(ext_raw).strip() != '' else None
+        ext_hard_raw = body.get('extend_hard_minutes')
+        ext_hard_val = float(ext_hard_raw) if ext_hard_raw is not None and str(ext_hard_raw).strip() != '' else None
+        sliding_raw = body.get('sliding_idle_minutes')
+        sliding_val = float(sliding_raw) if sliding_raw is not None and str(sliding_raw).strip() != '' else None
+        res = await asyncio.to_thread(
+            ctx.colab_registry.update_lease,
+            str(body.get('endpoint') or ''),
+            auto_unassign=raw_auto,
+            extend_minutes=ext_val,
+            extend_hard_minutes=ext_hard_val,
+            sliding_idle_minutes=sliding_val,
         )
         return web.json_response(res)
 
@@ -331,7 +356,7 @@ def register(app, ctx):
             auto_unassign=raw_auto_unassign,
             min_vram_gb=body.get('min_vram_gb', 0),
             sliding_idle_minutes=body.get('sliding_idle_minutes', 30.0),
-            hard_ttl_minutes=body.get('hard_ttl_minutes', 120.0),
+            hard_ttl_minutes=body.get('hard_ttl_minutes', 240.0),
             label=str(body.get('label') or ''),
         )
         return web.json_response({'ok': True, 'queue': res})
@@ -345,6 +370,7 @@ def register(app, ctx):
     app.router.add_get('/api/colab/runtimes', colab_runtimes_list)
     app.router.add_get('/api/colab/leases', colab_leases_list)
     app.router.add_post('/api/colab/runtimes/adopt', colab_runtime_adopt)
+    app.router.add_post('/api/colab/runtimes/lease', colab_runtime_lease_update)
     app.router.add_post('/api/colab/runtimes/unassign', colab_runtime_unassign)
     app.router.add_get('/api/colab/queue', colab_queue_status)
     app.router.add_post('/api/colab/queue/start', colab_queue_start)

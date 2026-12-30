@@ -295,25 +295,38 @@ def kernel_state(value):
     return str(getattr(status, 'name', status)).split('.')[-1].upper()
 
 
+def _is_missing_kaggle_kernel_error(api, ref: str, error: Exception) -> bool:
+    """Return True when Kaggle confirms a private kernel is absent (404 or masked 403 missing from kernels_list)."""
+    if getattr(error, 'status', None) == 404 or getattr(getattr(error, 'response', None), 'status_code', None) == 404:
+        return True
+    err_low = str(error or '').lower()
+    if '404' in err_low and 'not found' in err_low:
+        return True
+    if isinstance(error, ValueError) and 'Cannot access kernel' in str(error):
+        owner = api.get_config_value('username')
+        if owner and isinstance(ref, str) and '/' in ref and ref.split('/')[0].lower() == owner.lower():
+            for page in range(1, 21):
+                try:
+                    items = api.kernels_list(mine=True, page=page, page_size=100) or []
+                except Exception:
+                    break
+                if any(
+                    str((item.get('ref') if isinstance(item, dict) else getattr(item, 'ref', None)) or '').lower() == ref.lower()
+                    for item in items
+                ):
+                    break
+                if len(items) < 100:
+                    return True
+    return False
+
+
 def initial_kernel_state(api, ref):
     """Kaggle masks absent private kernels as 403; confirm absence in our own list."""
     try:
         return kernel_state(api.kernels_status(ref))
     except Exception as error:
-        if getattr(error, 'status', None) == 404 or getattr(getattr(error, 'response', None), 'status_code', None) == 404:
+        if _is_missing_kaggle_kernel_error(api, ref, error):
             return 'NEW'
-        if isinstance(error, ValueError) and 'Cannot access kernel' in str(error):
-            owner = api.get_config_value('username')
-            if owner and ref.split('/')[0].lower() == owner.lower():
-                for page in range(1, 21):
-                    try:
-                        items = api.kernels_list(mine=True, page=page, page_size=100) or []
-                    except Exception:
-                        break
-                    if any((item.get('ref') if isinstance(item, dict) else getattr(item, 'ref', None)) == ref for item in items):
-                        break
-                    if len(items) < 100:
-                        return 'NEW'
         raise Attention('无法确认 Kaggle 任务状态；请检查登录与平台权限，未重复提交。') from None
 
 
@@ -331,12 +344,27 @@ def parse_endpoint(text):
     return matches[-1] if matches else None
 
 
+_KAGGLE_SESSION_LIMIT_MSG = (
+    'Kaggle 单账号最多同时占用 2 个批处理 GPU 会话（含后台排队幽灵槽位，QUICK_SAVE 无法释放旧版本槽位）。'
+    '请在 Kaggle 页面左下角 Active Events 取消占位的旧会话，或先停止多余的 AetherHub Kaggle 任务后再重试。'
+)
+
+
+def _is_batch_gpu_limit_error(text: str) -> bool:
+    low = str(text or '').lower()
+    return 'maximum batch gpu session' in low or 'batch gpu session count' in low
+
+
 def pushed_kernel_ref(response, expected, api=None, cancel=None):
     def field(record, name):
         return record.get(name) if isinstance(record, dict) else getattr(record, name, None)
 
-    if response is None or field(response, 'error'):
-        raise Attention('Kaggle 未接受部署，请检查平台权限与配额；未切换当前模型。')
+    err_detail = str(field(response, 'error') or '').strip() if response is not None else ''
+    if response is None or err_detail:
+        if _is_batch_gpu_limit_error(err_detail):
+            raise Attention(_KAGGLE_SESSION_LIMIT_MSG)
+        suffix = f'（{err_detail[:200]}）' if err_detail else ''
+        raise Attention(f'Kaggle 未接受部署{suffix}，请检查平台权限与配额；未切换当前模型。')
     owner = expected.split('/')[0].lower()
     candidates = set()
     for name in ('ref', 'url'):
@@ -451,6 +479,124 @@ def kaggle_llama_service_source(key, selection, config=None, *, root=ROOT):
     return source
 
 
+def _wrap_python_as_ipynb(source_code: str) -> str:
+    """Wrap a Python launcher script as a valid nbformat v4 single-cell notebook JSON.
+
+    Kaggle Python 3.13 + kagglesdk SaveKernel routes batch runs through jupyter nbconvert,
+    which raises nbformat.reader.NotJSONError on plain .py script uploads.
+    """
+    lines = str(source_code or '').splitlines(keepends=True)
+    if not lines:
+        lines = ['pass\n']
+    nb = {
+        'cells': [
+            {
+                'cell_type': 'code',
+                'execution_count': None,
+                'id': 'aetherhub-worker',
+                'metadata': {},
+                'outputs': [],
+                'source': lines,
+            }
+        ],
+        'metadata': {
+            'kernelspec': {
+                'display_name': 'Python 3',
+                'language': 'python',
+                'name': 'python3',
+            },
+            'language_info': {
+                'name': 'python',
+                'version': '3.11.0',
+            },
+        },
+        'nbformat': 4,
+        'nbformat_minor': 5,
+    }
+    return json.dumps(nb, ensure_ascii=False, indent=1)
+
+
+def _parse_duration_sec(val) -> float | None:
+    if val is None:
+        return None
+    if hasattr(val, 'total_seconds'):
+        try:
+            return max(0.0, float(val.total_seconds()))
+        except Exception:
+            return None
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return max(0.0, float(val))
+    text = str(val).strip().lower()
+    if not text:
+        return None
+    if text.endswith('s'):
+        text = text[:-1].strip()
+    try:
+        return max(0.0, float(text))
+    except ValueError:
+        return None
+
+
+# Healthy Kaggle .ipynb jobs report gpuQuota.timeReserved == 0s for the ENTIRE time they sit in
+# QUEUED waiting on the global free T4x2 pool. Flushing at 3-5 minutes kicks healthy peak-hour jobs
+# back to the end of the queue; only flush notebook jobs after 25 minutes (1500s) of QUEUED+0s.
+KAGGLE_ZOMBIE_QUEUE_FLUSH_SEC = 1500.0
+
+
+def _kaggle_gpu_time_reserved_sec(api) -> float | None:
+    """Return currently reserved GPU quota seconds via kagglesdk, or None when unavailable."""
+    if not hasattr(api, 'build_kaggle_client'):
+        return None
+    try:
+        from kagglesdk.kernels.types.kernels_api_service import ApiGetAcceleratorQuotaStatisticsRequest
+    except (ImportError, AttributeError):
+        return None
+    try:
+        with api.build_kaggle_client() as kaggle_client:
+            kernels_ns = getattr(kaggle_client, 'kernels', None)
+            kernels_client = getattr(kernels_ns, 'kernels_api_client', None)
+            quota_fn = getattr(kernels_client, 'get_accelerator_quota_statistics', None)
+            if not callable(quota_fn):
+                return None
+            resp = quota_fn(ApiGetAcceleratorQuotaStatisticsRequest())
+            gpu_q = _extract_field(resp, ('gpu_quota', 'gpuQuota'))
+            if gpu_q is None:
+                return None
+            raw_res = _extract_field(gpu_q, ('time_reserved', 'timeReserved'))
+            if raw_res is None:
+                return 0.0
+            return _parse_duration_sec(raw_res)
+    except Exception:
+        return None
+
+
+def _is_remote_script_kernel(api, ref: str) -> bool:
+    """Return True if an existing remote Kaggle kernel has legacy kernel_type=='script'."""
+    if not hasattr(api, 'build_kaggle_client') or not isinstance(ref, str) or '/' not in ref:
+        return False
+    try:
+        from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest
+    except (ImportError, AttributeError):
+        return False
+    owner, _, slug = ref.partition('/')
+    try:
+        with api.build_kaggle_client() as kaggle_client:
+            kernels_ns = getattr(kaggle_client, 'kernels', None)
+            kernels_client = getattr(kernels_ns, 'kernels_api_client', None)
+            get_fn = getattr(kernels_client, 'get_kernel', None)
+            if not callable(get_fn):
+                return False
+            req = ApiGetKernelRequest()
+            req.user_name = owner
+            req.kernel_slug = slug
+            resp = get_fn(req)
+            meta = _extract_field(resp, ('metadata',))
+            ktype = str(_extract_field(meta, ('kernel_type', 'kernelType')) or '').strip().lower()
+            return ktype == 'script'
+    except Exception:
+        return False
+
+
 def kaggle_strata_service_source(key, selection, config=None, *, root=ROOT):
     """Build self-contained Strata CUDA (sm_75+) Kaggle Dual-T4 script with /kaggle/input auto-mount."""
     _, _, model = catalog.details(selection, config=config)
@@ -505,9 +651,9 @@ def prepare_kaggle(
         import aetherhub_paths
         source = aetherhub_paths.asset_path('recipes', 'kaggle', 'service.py', code_root=Path(root)).read_text(encoding='utf8')
         metadata = dict(
-            code_file='service.py',
+            code_file='service.ipynb',
             language='python',
-            kernel_type='script',
+            kernel_type='notebook',
             is_private=True,
             enable_gpu=True,
             enable_internet=True,
@@ -529,78 +675,144 @@ def prepare_kaggle(
         atomic_json(target, value)
     folder = private_root_fn(config) / ('kaggle-worker-' + catalog.key(selection) if catalog.is_new(selection) else 'kaggle-worker')
     folder.mkdir(parents=True, exist_ok=True)
+    prev_meta = {}
+    meta_path = folder / 'kernel-metadata.json'
+    if meta_path.is_file():
+        try:
+            prev_meta = json.loads(meta_path.read_text(encoding='utf8'))
+        except (OSError, ValueError):
+            prev_meta = {}
     _, _, selected_model = catalog.details(selection, config=config)
     if selected_model.get('engine') == 'strata' and kaggle_service_source_fn is None:
-        (folder / 'service.py').write_text(
-            kaggle_strata_service_source(value['api_key'], selection, config=config, root=root),
-            encoding='utf8',
-        )
+        worker_py_source = kaggle_strata_service_source(value['api_key'], selection, config=config, root=root)
         extra_ds = config.get('kaggle_strata_datasets')
         if isinstance(extra_ds, list) and extra_ds:
             metadata['dataset_sources'] = [str(d) for d in extra_ds if isinstance(d, str) and d.strip()]
     elif catalog.is_new(selection) and kaggle_service_source_fn is None:
-        (folder / 'service.py').write_text(
-            kaggle_llama_service_source(value['api_key'], selection, config=config, root=root),
-            encoding='utf8',
-        )
+        worker_py_source = kaggle_llama_service_source(value['api_key'], selection, config=config, root=root)
     else:
         guard = (
             "import subprocess\n"
             "_cards=subprocess.check_output(['nvidia-smi','--query-gpu=memory.total','--format=csv,noheader,nounits'],text=True).strip().splitlines()\n"
             "if len(_cards)<2 or sum(int(x) for x in _cards)<28000:raise RuntimeError('Expected two T4 GPUs; leaving the current client unchanged')\n"
         )
-        (folder / 'service.py').write_text(
-            guard + service_source_fn(source, old['api_key'], value['api_key'], selection, config=config),
-            encoding='utf8',
-        )
+        worker_py_source = guard + service_source_fn(source, old['api_key'], value['api_key'], selection, config=config)
+    # Package as nbformat v4 single-cell .ipynb (notebook) so Kaggle Python 3.13 nbconvert never fails with NotJSONError.
+    (folder / 'service.ipynb').write_text(_wrap_python_as_ipynb(worker_py_source), encoding='utf8')
+    metadata['code_file'] = 'service.ipynb'
+    metadata['kernel_type'] = 'notebook'
     owner = api.get_config_value('username') or metadata.get('id', '').split('/')[0]
     if not owner:
         raise Attention('请先用自己的 Kaggle 账号登录并确认用户名。')
-    metadata.update(id=owner + '/tingyulou-qwen-27b-workbench', title='TingYuLou Qwen 27B Workbench', is_private=True)
+    metadata.update(id=owner + '/tingyulou-qwen-27b-workbench-nb', title='TingYuLou Qwen 27B Workbench NB', is_private=True)
     if catalog.is_new(selection):
-        slug = 'wb-' + selection['model'] + '-' + str(selection['context'])
+        slug = 'wb-' + selection['model'] + '-' + str(selection['context']) + '-nb'
         metadata.update(id=owner + '/' + slug, title=slug)
-    atomic_json(folder / 'kernel-metadata.json', metadata)
+    atomic_json(meta_path, metadata)
     ref = metadata['id']
     _check_cancel(cancel, '本地Kaggle任务配置已准备；已取消远端查询与提交。')
     status = initial_state_fn(api, ref)
-    if status not in {'QUEUED', 'RUNNING'}:
+
+    def _push_fresh_kernel():
+        nonlocal ref
         _check_cancel(cancel, '本地Kaggle任务配置已准备；已取消远端提交。')
-        emit('提交工作台专用的私有 Kaggle 双 T4 任务，使用账号 GPU 配额。')
-        response = api.kernels_push(str(folder), timeout='8400', acc='NvidiaTeslaT4')
+        emit('提交工作台专用的私有 Kaggle 双 T4 Notebook 任务，使用账号 GPU 配额。')
+        try:
+            response = api.kernels_push(str(folder), timeout='8400', acc='NvidiaTeslaT4')
+        except Exception as push_err:
+            if _is_batch_gpu_limit_error(str(push_err or '')):
+                raise Attention(_KAGGLE_SESSION_LIMIT_MSG) from None
+            raise
         ref = pushed_ref_fn(response, ref, api, cancel)
         meta_changed = False
         if metadata['id'] != ref:
             metadata['id'] = ref
             meta_changed = True
+        metadata['pushed_at'] = round(time.time(), 2)
+        value['pushed_at'] = metadata['pushed_at']
+        meta_changed = True
         pushed_kid = _positive_int(_extract_field(response, ('kernel_id', 'kernelId')))
         pushed_sid = _positive_int(_extract_field(response, ('kernel_session_id', 'kernelSessionId', 'session_id', 'sessionId')))
         pushed_ver = _positive_int(_extract_field(response, ('version_number', 'versionNumber')))
         if pushed_kid is not None:
             metadata['kernel_id'] = pushed_kid
             value['kernel_id'] = pushed_kid
-            meta_changed = True
         if pushed_sid is not None:
             metadata['kernel_session_id'] = pushed_sid
             value['kernel_session_id'] = pushed_sid
-            meta_changed = True
         if pushed_ver is not None:
             metadata['version_number'] = pushed_ver
             value['version_number'] = pushed_ver
-            meta_changed = True
         if meta_changed:
-            atomic_json(folder / 'kernel-metadata.json', metadata)
+            atomic_json(meta_path, metadata)
             atomic_json(target, value)
+
+    def _flush_zombie_queue_and_repush(reason_label: str):
+        emit(f'检测到 Kaggle 远端任务疑似僵死排队（{reason_label}），正在删除该临时工作台副本释放 GPU 队列槽位并重新提交…')
+        try:
+            del_res = cancel_kaggle_kernel_session(
+                api,
+                ref,
+                kernel_id=_positive_int(prev_meta.get('kernel_id') or value.get('kernel_id')),
+                emit=emit,
+            )
+            if del_res.get('cancelled') and del_res.get('method') == 'delete_managed_kernel':
+                if cancel.wait(1.5):
+                    raise Stopped('已取消等待，临时工作台副本已删除释放槽位。')
+        except Stopped:
+            raise
+        except Exception:
+            pass
+        _push_fresh_kernel()
+
+    reused_queue_age_sec = None
+    unstuck_done = False
+    if status not in {'QUEUED', 'RUNNING'}:
+        _push_fresh_kernel()
+    elif status == 'QUEUED':
+        prev_pushed_at = prev_meta.get('pushed_at') or value.get('pushed_at')
+        queue_age_sec = (
+            max(0.0, time.time() - float(prev_pushed_at))
+            if isinstance(prev_pushed_at, (int, float)) and prev_pushed_at > 0
+            else None
+        )
+        if _is_remote_script_kernel(api, ref):
+            unstuck_done = True
+            _flush_zombie_queue_and_repush('旧版 script 格式不兼容 nbconvert')
+        elif queue_age_sec is not None and queue_age_sec >= KAGGLE_ZOMBIE_QUEUE_FLUSH_SEC:
+            reserved_sec = _kaggle_gpu_time_reserved_sec(api)
+            if reserved_sec is not None and reserved_sec <= 0.0:
+                unstuck_done = True
+                _flush_zombie_queue_and_repush(f'已排队 {int(queue_age_sec // 60)} 分钟且 timeReserved=0s')
+            else:
+                reused_queue_age_sec = queue_age_sec
+                emit(f'复用工作台任务，当前状态：{status}（已排队约 {int(queue_age_sec // 60)} 分钟，保留当前顺位）。')
+        else:
+            reused_queue_age_sec = queue_age_sec
+            if queue_age_sec is not None and queue_age_sec >= 60.0:
+                emit(f'复用工作台任务，当前状态：{status}（已排队约 {int(queue_age_sec // 60)} 分钟，保留当前顺位）。')
+            else:
+                emit('复用工作台任务，当前状态：' + status + '。')
     else:
         emit('复用工作台任务，当前状态：' + status + '。')
-    deadline = time.monotonic() + 1800
+    stall_timeout = 1800.0
+    now_start = time.monotonic()
+    deadline = now_start + stall_timeout
+    hard_deadline = now_start + 10800.0
     running_since = None
+    queued_since = (
+        (now_start - reused_queue_age_sec)
+        if (status == 'QUEUED' and reused_queue_age_sec is not None)
+        else (now_start if status == 'QUEUED' else None)
+    )
     last_heartbeat = 0.0
+    last_queue_heartbeat = now_start
     previous = None
     seen_log_markers = set()
     recent_log_lines = []
     last_stream_err = ''
     last_verify_err = ''
+    consecutive_status_errs = 0
     log_tags = (
         '[kaggle-llama] ',
         '[kaggle-strata] ',
@@ -616,7 +828,18 @@ def prepare_kaggle(
     while time.monotonic() < deadline:
         if cancel.is_set():
             raise Stopped('已取消等待，Kaggle 已提交任务保持原状。')
-        raw_status = api.kernels_status(ref)
+        try:
+            raw_status = api.kernels_status(ref)
+            consecutive_status_errs = 0
+        except (requests.RequestException, ConnectionError, OSError) as status_err:
+            consecutive_status_errs += 1
+            if consecutive_status_errs == 1:
+                emit(f'Kaggle 状态查询连接短暂波动（{status_err.__class__.__name__}），自动重试…')
+            if consecutive_status_errs >= 10:
+                raise Attention(f'Kaggle 状态查询连续失败（{status_err.__class__.__name__}），云端任务已保留，请检查网络后重试。') from None
+            if cancel.wait(5):
+                raise Stopped('已取消等待，云端任务保持原状。')
+            continue
         status = state_fn(raw_status)
         failure_msg = ''
         if isinstance(raw_status, dict):
@@ -626,9 +849,34 @@ def prepare_kaggle(
         if status != previous:
             emit('Kaggle：' + status + '；排队不等于模型就绪。')
             previous = status
+            deadline = min(hard_deadline, time.monotonic() + stall_timeout)
             if status == 'RUNNING':
                 running_since = time.monotonic()
+                queued_since = None
                 last_heartbeat = running_since
+            elif status == 'QUEUED':
+                queued_since = queued_since or time.monotonic()
+        elif (
+            status == 'QUEUED'
+            and not unstuck_done
+            and queued_since is not None
+            and (time.monotonic() - queued_since) >= KAGGLE_ZOMBIE_QUEUE_FLUSH_SEC
+        ):
+            reserved_now = _kaggle_gpu_time_reserved_sec(api)
+            if reserved_now is not None and reserved_now <= 0.0:
+                unstuck_done = True
+                queued_since = time.monotonic()
+                last_queue_heartbeat = queued_since
+                _flush_zombie_queue_and_repush(f'排队超过 {int(KAGGLE_ZOMBIE_QUEUE_FLUSH_SEC // 60)} 分钟且 timeReserved=0s')
+                previous = None
+                if cancel.wait(4):
+                    raise Stopped('已取消等待，云端任务保持原状。')
+                continue
+        elif status == 'QUEUED' and queued_since is not None and time.monotonic() - last_queue_heartbeat >= 60:
+            elapsed_q = max(0, int(time.monotonic() - queued_since))
+            q_mins, q_secs = divmod(elapsed_q, 60)
+            emit(f'Kaggle：QUEUED（已排队 {q_mins}分{q_secs:02d}秒，等待免费 T4x2 池放卡，保留当前顺位）')
+            last_queue_heartbeat = time.monotonic()
         elif status == 'RUNNING' and running_since is not None and time.monotonic() - last_heartbeat >= 30:
             elapsed_s = int(time.monotonic() - running_since)
             mins, secs = divmod(elapsed_s, 60)
@@ -663,6 +911,7 @@ def prepare_kaggle(
                             stripped = line.strip()
                             if stripped and (not recent_log_lines or recent_log_lines[-1] != stripped):
                                 recent_log_lines.append(stripped[:180])
+                                deadline = min(hard_deadline, time.monotonic() + stall_timeout)
                                 if len(recent_log_lines) > 12:
                                     recent_log_lines.pop(0)
                             for tag_prefix in log_tags:
@@ -737,6 +986,104 @@ def _extract_field(obj, names):
     return None
 
 
+_SESSION_ID_FIELDS = (
+    'kernel_session_id',
+    'kernelSessionId',
+    'current_kernel_session_id',
+    'currentKernelSessionId',
+    'session_id',
+    'sessionId',
+)
+
+
+_MANAGED_LEGACY_SLUGS = frozenset({
+    'tingyulou-qwen-27b-workbench',
+    'tingyulou-qwen-27b-workbench-nb',
+})
+
+
+def _is_aetherhub_managed_kaggle_slug(ref: str) -> bool:
+    """Return True ONLY for AetherHub auto-generated disposable worker kernels (never user personal notebooks)."""
+    if not isinstance(ref, str) or '/' not in ref:
+        return False
+    _, _, slug = ref.partition('/')
+    clean = slug.strip().lower()
+    return clean.startswith('wb-') or clean in _MANAGED_LEGACY_SLUGS
+
+
+def _delete_managed_kaggle_kernel(kernels_client, ref: str, *, emit=None) -> dict:
+    """Release a Kaggle batch GPU slot cleanly by deleting an AetherHub-managed disposable worker kernel.
+
+    IMPORTANT: Kaggle's QUICK_SAVE only creates a new draft version and deceives ``kernels_status()`` while
+    leaving the older version stuck in Kaggle Active Events occupying one of the 2 batch GPU session slots.
+    ``delete_kernel`` actually frees the backend GPU slot, so we allow it ONLY on AetherHub's disposable
+    ``wb-*`` worker slugs and NEVER on personal user notebooks.
+    """
+    if not isinstance(ref, str) or '/' not in ref:
+        return {'attempted': False, 'cancelled': False, 'reason': 'invalid_ref', 'method': 'delete_managed_kernel'}
+    if not _is_aetherhub_managed_kaggle_slug(ref):
+        return {
+            'attempted': False,
+            'cancelled': False,
+            'reason': 'personal_notebook_requires_manual_cancel',
+            'method': 'none',
+            'error': (
+                'Kaggle 公开 SDK 未返回 kernel_session_id，且 QUICK_SAVE 不会释放后台 GPU 排队槽位；'
+                '为保护个人 Notebook 历史版本未执行删除，请在 Kaggle Active Events 手动点击 Cancel Session。'
+            ),
+        }
+    delete_fn = getattr(kernels_client, 'delete_kernel', None)
+    if not callable(delete_fn):
+        return {'attempted': False, 'cancelled': False, 'reason': 'sdk_unsupported', 'method': 'delete_managed_kernel'}
+    try:
+        from kagglesdk.kernels.types.kernels_api_service import ApiDeleteKernelRequest
+    except (ImportError, AttributeError):
+        return {'attempted': False, 'cancelled': False, 'reason': 'sdk_unsupported', 'method': 'delete_managed_kernel'}
+
+    owner, _, slug = ref.partition('/')
+    try:
+        del_req = ApiDeleteKernelRequest()
+        del_req.user_name = owner
+        del_req.kernel_slug = slug
+        del_resp = delete_fn(del_req)
+    except Exception as exc:
+        err_txt = str(exc or '')
+        if '404' in err_txt or 'not found' in err_txt.lower():
+            return {
+                'attempted': True,
+                'cancelled': True,
+                'reason': 'already_deleted',
+                'method': 'delete_managed_kernel',
+                'session_id': None,
+            }
+        return {
+            'attempted': True,
+            'cancelled': False,
+            'reason': 'delete_exception',
+            'method': 'delete_managed_kernel',
+            'error': err_txt[:200],
+        }
+
+    err_msg = str(_extract_field(del_resp, ('error_message', 'errorMessage', 'error')) or '').strip()
+    if err_msg:
+        return {
+            'attempted': True,
+            'cancelled': False,
+            'reason': 'delete_error',
+            'method': 'delete_managed_kernel',
+            'error': err_msg[:200],
+        }
+    if callable(emit):
+        emit(f'已删除 AetherHub 临时工作台副本（{ref}），彻底释放 Kaggle 后台 GPU 队列槽位。')
+    return {
+        'attempted': True,
+        'cancelled': True,
+        'reason': 'ok',
+        'method': 'delete_managed_kernel',
+        'session_id': None,
+    }
+
+
 def cancel_kaggle_kernel_session(
     api,
     ref,
@@ -746,27 +1093,30 @@ def cancel_kaggle_kernel_session(
     raw_status=None,
     emit=None,
 ) -> dict:
-    """Cancel a running/queued Kaggle kernel session via kagglesdk native cancel_kernel_session with graceful fallback."""
+    """Cancel a running/queued Kaggle kernel session safely without leaking GPU queue slots.
+
+    Never confuses Notebook ``kernel_id`` (``ApiKernelMetadata.id``) with a run's ``kernel_session_id``
+    (which causes HTTP 403 Forbidden by hitting unrelated sessions), and never uses ``QUICK_SAVE``
+    (which leaves the previous version occupying Kaggle's 2-slot batch GPU quota). Uses native
+    ``cancel_kernel_session`` when a true session ID is present, and falls back to ``delete_kernel``
+    strictly on AetherHub's own disposable ``wb-*`` worker slugs.
+    """
     if not hasattr(api, 'build_kaggle_client'):
         return {'attempted': False, 'cancelled': False, 'reason': 'sdk_unsupported', 'session_id': None}
 
+    known_kernel_id = _positive_int(kernel_id)
     target_session_id = (
         _positive_int(session_id)
-        or _positive_int(_extract_field(raw_status, ('kernel_session_id', 'kernelSessionId', 'session_id', 'sessionId', 'id')))
-        or _positive_int(kernel_id)
+        or _positive_int(_extract_field(raw_status, _SESSION_ID_FIELDS))
     )
-
-    try:
-        from kagglesdk.kernels.types.kernels_api_service import ApiCancelKernelSessionRequest
-    except (ImportError, AttributeError):
-        return {'attempted': False, 'cancelled': False, 'reason': 'sdk_unsupported', 'session_id': target_session_id}
 
     try:
         with api.build_kaggle_client() as kaggle_client:
             kernels_ns = getattr(kaggle_client, 'kernels', None)
             kernels_client = getattr(kernels_ns, 'kernels_api_client', None)
             cancel_fn = getattr(kernels_client, 'cancel_kernel_session', None)
-            if not callable(cancel_fn):
+            delete_fn = getattr(kernels_client, 'delete_kernel', None)
+            if not callable(cancel_fn) and not callable(delete_fn):
                 return {'attempted': False, 'cancelled': False, 'reason': 'sdk_unsupported', 'session_id': target_session_id}
 
             if target_session_id is None and isinstance(ref, str) and '/' in ref:
@@ -780,12 +1130,11 @@ def cancel_kaggle_kernel_session(
                         get_req.kernel_slug = slug
                         k_resp = get_kernel_fn(get_req)
                         k_meta = _extract_field(k_resp, ('metadata',))
-                        target_session_id = _positive_int(
-                            _extract_field(
-                                k_meta,
-                                ('kernel_session_id', 'kernelSessionId', 'current_kernel_session_id', 'session_id', 'id'),
-                            )
-                        )
+                        meta_kid = _positive_int(_extract_field(k_meta, ('id', 'kernel_id', 'kernelId')))
+                        if meta_kid is not None and known_kernel_id is None:
+                            known_kernel_id = meta_kid
+                        # Strictly read session-ID fields ONLY — NEVER k_meta.id (that is kernel_id!).
+                        target_session_id = _positive_int(_extract_field(k_meta, _SESSION_ID_FIELDS))
                     except Exception:
                         pass
 
@@ -795,34 +1144,72 @@ def cancel_kaggle_kernel_session(
                     for item in items:
                         item_ref = str(_extract_field(item, ('ref',)) or '')
                         if item_ref.lower() == str(ref or '').lower():
-                            target_session_id = _positive_int(
-                                _extract_field(item, ('kernel_session_id', 'kernelSessionId', 'session_id', 'id'))
-                            )
+                            # Strictly read session-ID fields ONLY — NEVER item.id (that is kernel_id!).
+                            target_session_id = _positive_int(_extract_field(item, _SESSION_ID_FIELDS))
                             if target_session_id is not None:
                                 break
                 except Exception:
                     pass
 
-            if target_session_id is None:
-                return {'attempted': False, 'cancelled': False, 'reason': 'missing_session_id', 'session_id': None}
+            # Defense in depth: if a caller accidentally passed kernel_id without an explicit session_id, do not send it.
+            if session_id is None and target_session_id is not None and known_kernel_id is not None and target_session_id == known_kernel_id:
+                target_session_id = None
 
-            req = ApiCancelKernelSessionRequest()
-            req.kernel_session_id = target_session_id
-            resp = cancel_fn(req)
-            err_msg = str(_extract_field(resp, ('error_message', 'errorMessage', 'error')) or '').strip()
-            if err_msg:
+            cancel_err = None
+            if target_session_id is not None and callable(cancel_fn):
+                try:
+                    from kagglesdk.kernels.types.kernels_api_service import ApiCancelKernelSessionRequest
+                    req = ApiCancelKernelSessionRequest()
+                    req.kernel_session_id = target_session_id
+                    resp = cancel_fn(req)
+                    err_msg = str(_extract_field(resp, ('error_message', 'errorMessage', 'error')) or '').strip()
+                    if not err_msg:
+                        return {
+                            'attempted': True,
+                            'cancelled': True,
+                            'method': 'cancel_kernel_session',
+                            'reason': 'ok',
+                            'session_id': target_session_id,
+                        }
+                    cancel_err = err_msg[:200]
+                except (ImportError, AttributeError):
+                    cancel_err = None
+                except Exception as exc:
+                    cancel_err = str(exc)[:200]
+
+            # Real GPU-slot release fallback: delete ONLY AetherHub-managed disposable wb-* worker kernels.
+            # Personal user notebooks are NEVER deleted and NEVER fake-cancelled via QUICK_SAVE.
+            del_res = _delete_managed_kaggle_kernel(kernels_client, ref, emit=emit)
+            if del_res.get('cancelled'):
+                if cancel_err:
+                    del_res['fallback_from'] = cancel_err
+                return del_res
+
+            if cancel_err:
                 return {
                     'attempted': True,
                     'cancelled': False,
                     'reason': 'api_error',
                     'session_id': target_session_id,
-                    'error': err_msg[:200],
+                    'error': cancel_err,
+                    'delete_reason': del_res.get('reason'),
                 }
+            if del_res.get('reason') == 'personal_notebook_requires_manual_cancel':
+                return {
+                    'attempted': False,
+                    'cancelled': False,
+                    'reason': 'personal_notebook_requires_manual_cancel',
+                    'session_id': None,
+                    'error': del_res.get('error', ''),
+                }
+            if not callable(cancel_fn) and not callable(delete_fn):
+                return {'attempted': False, 'cancelled': False, 'reason': 'sdk_unsupported', 'session_id': None}
             return {
-                'attempted': True,
-                'cancelled': True,
-                'reason': 'ok',
-                'session_id': target_session_id,
+                'attempted': bool(del_res.get('attempted')),
+                'cancelled': False,
+                'reason': del_res.get('reason') if del_res.get('attempted') else 'missing_session_id',
+                'session_id': None,
+                'error': del_res.get('error', ''),
             }
     except (ImportError, AttributeError):
         return {'attempted': False, 'cancelled': False, 'reason': 'sdk_unsupported', 'session_id': target_session_id}
@@ -870,7 +1257,12 @@ def stop_kaggle(
     owner = str(api.get_config_value('username') or '').strip()
     if not owner or ref.split('/')[0].lower() != owner.lower():
         raise Attention('Kaggle任务不属于当前授权账号，未停止。')
-    raw_status = api.kernels_status(ref)
+    try:
+        raw_status = api.kernels_status(ref)
+    except Exception as status_err:
+        if _is_missing_kaggle_kernel_error(api, ref, status_err):
+            return {'state': 'already_stopped', 'kernel_status': 'DELETED'}
+        raise
     status = state_fn(raw_status)
     if status in {'COMPLETE', 'ERROR', 'CANCELLED', 'CANCELED'}:
         return {'state': 'already_stopped', 'kernel_status': status}
@@ -927,7 +1319,8 @@ def stop_kaggle(
             emit=emit,
         )
         if res.get('cancelled'):
-            emit('已调用 Kaggle 官方接口 cancel_kernel_session 取消远端会话，等待平台确认释放 GPU。')
+            if res.get('method') == 'cancel_kernel_session':
+                emit('已调用 Kaggle 官方接口 cancel_kernel_session 取消远端会话，等待平台确认释放 GPU。')
         return res
 
     native_cancel_res = None
@@ -944,7 +1337,7 @@ def stop_kaggle(
                     'cache': 'Temporary model cache will be downloaded again',
                 }
                 if native_cancel_res and native_cancel_res.get('cancelled'):
-                    out['method'] = 'cancel_kernel_session'
+                    out['method'] = native_cancel_res.get('method') or 'cancel_kernel_session'
                     out['session_id'] = native_cancel_res.get('session_id')
                 return out
             if status == 'ERROR':
@@ -952,18 +1345,35 @@ def stop_kaggle(
                     return {
                         'state': 'stopped',
                         'kernel_status': status,
-                        'method': 'cancel_kernel_session',
+                        'method': native_cancel_res.get('method') or 'cancel_kernel_session',
                         'session_id': native_cancel_res.get('session_id'),
                     }
                 raise Attention('Kaggle任务已结束，但不是正常完成；请在平台检查输出保存情况。')
             if attempt == 9 and native_cancel_res is None:
-                emit('Kaggle 优雅停机超时未退出，正在自动升级调用 cancel_kernel_session 取消远端会话…')
+                emit('Kaggle 优雅停机超时未退出，正在自动升级释放远端 GPU 会话…')
                 native_cancel_res = _try_native_cancel()
+                if native_cancel_res.get('cancelled') and native_cancel_res.get('method') == 'delete_managed_kernel':
+                    return {
+                        'state': 'stopped',
+                        'kernel_status': 'DELETED',
+                        'method': 'delete_managed_kernel',
+                        'session_id': None,
+                        'cache': 'Temporary model cache will be downloaded again',
+                    }
         raise Attention('Kaggle停止请求已发出，平台仍未确认结束；未标记GPU已关闭。')
 
-    # Tunnel absent/dead/404 or queued: directly call kagglesdk native cancel_kernel_session.
+    # Tunnel absent/dead/404 or queued: cancel via real session_id or delete_kernel (managed wb-* only).
     native_cancel_res = _try_native_cancel()
     if native_cancel_res.get('cancelled'):
+        cancel_method = native_cancel_res.get('method') or 'cancel_kernel_session'
+        if cancel_method == 'delete_managed_kernel':
+            return {
+                'state': 'stopped',
+                'kernel_status': 'DELETED',
+                'method': 'delete_managed_kernel',
+                'session_id': None,
+                'cache': 'Temporary model cache will be downloaded again',
+            }
         for _ in range(30):
             if cancel.wait(3):
                 raise Stopped('已取消等待；Kaggle取消请求仍可能继续完成。')
@@ -973,18 +1383,20 @@ def stop_kaggle(
                 return {
                     'state': 'stopped',
                     'kernel_status': status,
-                    'method': 'cancel_kernel_session',
+                    'method': cancel_method,
                     'session_id': native_cancel_res.get('session_id'),
                     'cache': 'Temporary model cache will be downloaded again',
                 }
-        raise Attention('已调用 Kaggle cancel_kernel_session 取消会话，平台仍未确认结束；请在 Active Events 核对。')
+        raise Attention(f'已通过 Kaggle {cancel_method} 取消会话，平台仍未确认结束；请在 Active Events 核对。')
 
     reason = native_cancel_res.get('reason')
     if reason == 'sdk_unsupported':
-        detail = '当前 kagglesdk 版本不支持 cancel_kernel_session，请升级 kaggle/kagglesdk 或在 Active Events 手动停止'
+        detail = '当前 kagglesdk 版本不支持 cancel_kernel_session / delete_kernel，请升级 kaggle/kagglesdk 或在 Active Events 手动停止'
+    elif reason == 'personal_notebook_requires_manual_cancel':
+        detail = native_cancel_res.get('error') or '该任务非 AetherHub 临时工作台副本，请在 Active Events 手动停止'
     elif reason == 'missing_session_id':
         detail = '未能解析该任务的 kernel_session_id，请在 Active Events 手动停止'
     else:
-        detail = f"cancel_kernel_session 未能完成（{native_cancel_res.get('error') or reason}），请在 Active Events 核对"
+        detail = f"远端停止未能完成（{native_cancel_res.get('error') or reason}），请在 Active Events 核对"
     prefix = (graceful_error + '；') if graceful_error else ''
     raise Attention(f'{prefix}{detail}；未停止其他 Notebook。')
